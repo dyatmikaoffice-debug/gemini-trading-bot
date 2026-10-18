@@ -1,5 +1,16 @@
 # A/B FORWARD-TEST BOT: MOTHER BAR A / ENGULFING-OIL B / MOTHER BAR C
 # =====================================================================
+# 2026-10-17 PLAYBOOK REVISION (A / B / C improvements from the signals_rows analysis):
+#   * A and C: inside-bar COUNT filter (per-bot blocked sets, Telegram switches /a_ib_<n>_on|off,
+#     /c_ib_<n>_on|off, /a_ib_status, /a_ib_playbook, /a_ib_all, /a_ib_allowlist, /a_playbook ...).
+#       A blocks 1,2,3,8,11 | C blocks 3,5,6,7.  Momentum Break OFF and all flips OFF on A.
+#       C: original Momentum Break OFF, FLIPPED Momentum Break kept (C is PAPER; needs 30+ trades before any live use).
+#   * B (engulfing oil): direction lock BUY_ONLY (new modes BUY_ONLY / SELL_ONLY; /b_trend = follow MA40),
+#     candle size cap <= 1.58 ATR, ADX <= 51.4 (the bot's logged ADX, which is the M5 ADX), engulfed-body ratio NOT in 26-43%.
+#     Gates switch with /b_pb_on|off, /b_size_on|off, /b_adx_on|off, /b_body_on|off, /b_playbook, /b_pb_status.
+#   * One-time migration: on first start with PLAYBOOK_VERSION below, the playbook values overwrite any persisted
+#     toggles (saved Telegram choices otherwise win on restart). Every switch still works afterwards.
+# =====================================================================
 # 2026-10-14 REVISION (Bot B rewrite):
 #   * Bot B is now an ENGULFING strategy on CRUDE OIL (CLS10.m, M5) fed ONLY by the MT5 EA
 #     (POST /mt5-market-data with "symbol":"CLS10.m","timeframe":"M5"). See the ENG_*/OIL_* constants.
@@ -271,8 +282,57 @@ RG_EDGE_ATR = 1.0                # edge zone for range fades (capped at 25% of t
 RG_TOUCH_NEAR_ATR = 0.30         # engulfing extreme within this x ATR of MA40 (or beyond it) counts as a touch
 RG_TOUCH_MAX_PEN_ATR = 1.0       # ... but not if it pierced MA40 by more than this x ATR
 OIL_SPREAD_ASSUMED = 0.03        # price units, used only by /whatif net-of-spread numbers
-OIL_DIRECTION_MODE = "BOTH"     # BOTH | MA40  (persisted in bot_settings as "oil_direction_mode")
-OIL_DIRECTION_MODES = {"BOTH", "MA40"}
+OIL_DIRECTION_MODE = "BUY_ONLY"   # BUY_ONLY | SELL_ONLY | BOTH | MA40 (= trend following: BUY above MA40, SELL below)  (persisted as "oil_direction_mode"). PLAYBOOK 2026-10-17: BUY_ONLY
+OIL_DIRECTION_MODES = {"BOTH", "MA40", "BUY_ONLY", "SELL_ONLY"}
+
+# --- BOT B PLAYBOOK GATES (2026-10-17). Each gate has its own Telegram switch; the direction lock is OIL_DIRECTION_MODE above. ---
+ENG_PB_MAX_RANGE_ATR = 1.58        # engulfing candle range must be <= this x ATR (skip climax candles)
+ENG_PB_MAX_ADX = 51.4              # the ADX the bot logs for B (computed on the M5 chart, stored in the adx_15m column) must be <= this
+ENG_PB_BODY_BAND = (0.26, 0.43)    # engulfed body / engulfing body (the logged "engulfed body=NN%") must NOT fall inside this band
+_eng_pb = {"on": True, "size": True, "adx": True, "body": True}    # "on" is the master switch for the three gates
+B_PLAYBOOK_COMMANDS = {"/b_buyonly", "/b_sellonly", "/b_trend", "/b_playbook", "/b_pb_status", "/b_pb_on", "/b_pb_off",
+                       "/b_size_on", "/b_size_off", "/b_adx_on", "/b_adx_off", "/b_body_on", "/b_body_off"}
+
+def _eng_playbook_filter(action: str, m: dict):
+    """Applied to the FINAL decision of every rule set. Returns (action, m); a blocked setup becomes HOLD with a reason."""
+    if action not in ("BUY", "SELL"):
+        return action, m
+    if OIL_DIRECTION_MODE == "BUY_ONLY" and action == "SELL":
+        return "HOLD", dict(m, reason="SELL blocked: direction lock = BUY only")
+    if OIL_DIRECTION_MODE == "SELL_ONLY" and action == "BUY":
+        return "HOLD", dict(m, reason="BUY blocked: direction lock = SELL only")
+    if not _eng_pb["on"]:
+        return action, m
+    if _eng_pb["size"] and m.get("range_atr", 0.0) > ENG_PB_MAX_RANGE_ATR:
+        return "HOLD", dict(m, reason=f"{action} blocked by playbook: engulfing range {m['range_atr']:.2f} ATR > {ENG_PB_MAX_RANGE_ATR:.2f}")
+    if _eng_pb["adx"] and m.get("adx", 0.0) > ENG_PB_MAX_ADX:
+        return "HOLD", dict(m, reason=f"{action} blocked by playbook: ADX {m['adx']:.1f} > {ENG_PB_MAX_ADX:.1f}")
+    br = m.get("body_ratio")
+    if _eng_pb["body"] and br is not None and ENG_PB_BODY_BAND[0] <= br <= ENG_PB_BODY_BAND[1]:
+        return "HOLD", dict(m, reason=f"{action} blocked by playbook: engulfed body {br*100:.0f}% is inside the {ENG_PB_BODY_BAND[0]*100:.0f}-{ENG_PB_BODY_BAND[1]*100:.0f}% dead band")
+    return action, m
+
+def eng_pb_status_text(note: str = "") -> str:
+    on = lambda b: "ON" if b else "OFF"
+    lines = ["🛡️ *BOT B -- PLAYBOOK STATUS*"]
+    if note:
+        lines.append(note)
+    lines += ["", f"Direction: *{OIL_DIRECTION_MODE}* (`/b_buyonly` `/b_sellonly` `/b_both` `/b_trend` = follow MA40)",
+              f"Gates master: *{on(_eng_pb['on'])}* (`/b_pb_on` / `/b_pb_off`)",
+              f"• Size cap <= {ENG_PB_MAX_RANGE_ATR} ATR: *{on(_eng_pb['size'])}* (`/b_size_on|off`)",
+              f"• ADX <= {ENG_PB_MAX_ADX} (bot's logged ADX = M5 chart): *{on(_eng_pb['adx'])}* (`/b_adx_on|off`)",
+              f"• Engulfed-body dead band {ENG_PB_BODY_BAND[0]*100:.0f}-{ENG_PB_BODY_BAND[1]*100:.0f}%: *{on(_eng_pb['body'])}* (`/b_body_on|off`)",
+              "", "`/b_playbook` re-applies: BUY only + all three gates ON."]
+    return "\n".join(lines)
+
+def apply_playbook_b() -> str:
+    global OIL_DIRECTION_MODE
+    OIL_DIRECTION_MODE = "BUY_ONLY"
+    set_setting("oil_direction_mode", OIL_DIRECTION_MODE)
+    for k in _eng_pb:
+        _eng_pb[k] = True
+        set_setting(f"eng_pb_{k}", "on")
+    return "B: BUY only, size cap, ADX cap and body dead band all ON"
 mt5_market_cache_oil = {"df": None, "updated_at": None, "source": None}   # B's oil M5 feed, pushed by the MT5 EA
 ONE_DIRECTION_MODES = {"BUY_ONLY", "DYNAMIC", "BOTH"}
 
@@ -347,6 +407,9 @@ MT5_DATA_CACHE_TTL_SECONDS = 90  # widened 2026-09-24: was 20s, too tight for th
                                   # at most 1 closed bar old", which is fine for M1 execution.
 mt5_market_cache = {"df": None, "updated_at": None, "source": None}
 mt5_market_cache_m1 = {"df": None, "updated_at": None, "source": None}  # Bot A's free M1 feed, pushed by the MT5 EA
+# Last Twelve Data bars the scanner already fetched (zero extra API calls). /chart for A and C falls back to these when the
+# MT5 EA is not pushing gold M1 / M5 bars. Shape: {"df": DataFrame, "at": utc datetime}
+_gold_td_last = {"M1": None, "M5": None}
 
 EMA_TREND_FAST = 5
 EMA_TREND_SLOW = 9
@@ -2420,7 +2483,7 @@ MB_CONFIG_A_V2.update({
 # always runs all 6 triggers regardless (see MB_CONFIG_A_V2 above).
 _c_trigger_state = {
     "fib25": True, "fib50": True, "fib618": True, "fib75": True,
-    "close_break": True, "momentum": MB_MOMENTUM_BREAK_ENABLED,
+    "close_break": True, "momentum": True,   # PLAYBOOK 2026-10-17: ON together with c_flip momentum = FLIPPED Momentum Break only (the original stays off)
 }
 _C_FIB_LEVELS = {"fib25": 0.25, "fib50": 0.50, "fib618": 0.618, "fib75": 0.75}
 
@@ -2456,9 +2519,9 @@ _FLIP_LABELS = {"fib25": "Fib 25%", "fib50": "Fib 50%", "fib618": "Fib 62%", "fi
                 "close_break": "Close Break", "momentum": "Momentum Break"}
 # Defaults follow the forward-test sample: flip everything that is net-negative, leave the one
 # profitable entry (Fib 25% on A; Fib 25% + Close Break on C) alone.
-_a_flip_state = {"fib25": False, "fib50": True, "fib618": True, "fib75": True, "close_break": True, "momentum": True}
+_a_flip_state = {"fib25": False, "fib50": False, "fib618": False, "fib75": False, "close_break": False, "momentum": False}   # PLAYBOOK 2026-10-17: A flips all OFF
 _c_flip_state = {"fib25": False, "fib50": True, "fib618": True, "fib75": True, "close_break": False, "momentum": True}
-_a_trigger_state = {k: True for k in _FLIP_ENTRY_KEYS}   # A per-entry ON/OFF (C has _c_trigger_state)
+_a_trigger_state = {k: (k != "momentum") for k in _FLIP_ENTRY_KEYS}   # A per-entry ON/OFF (C has _c_trigger_state). PLAYBOOK 2026-10-17: A Momentum Break OFF
 
 def _apply_a_trigger_state():
     """Same idea as _apply_c_trigger_state, for MB_CONFIG_A_V2 (A used to always run all 6)."""
@@ -2467,6 +2530,102 @@ def _apply_a_trigger_state():
     MB_CONFIG_A_V2["retrace_levels"] = tuple(
         lvl for key, lvl in _C_FIB_LEVELS.items() if _a_trigger_state[key]
     )
+
+# =====================================================================
+# PLAYBOOK 2026-10-17 -- inside-bar COUNT filter for A and C + one-shot playbook apply
+# "Allowed" = the number of inside bars in the Mother Bar structure may be traded; "blocked" = HOLD.
+# Counts outside MB_MIN_INSIDE_BARS..MB_MAX_INSIDE_BARS (1..12) were already never traded.
+# =====================================================================
+PLAYBOOK_VERSION = "2026-10-17"
+IB_ALL = tuple(range(1, MB_MAX_INSIDE_BARS + 1))
+A_IB_BLOCKED_DEFAULT = (1, 2, 3, 8, 11)
+C_IB_BLOCKED_DEFAULT = (3, 5, 6, 7)
+A_IB_ALLOWLIST_PRESET = (4, 6, 10, 12)      # forward-test preset only (not the default): A trades ONLY these counts
+_ib_blocked = {"a": set(A_IB_BLOCKED_DEFAULT), "c": set(C_IB_BLOCKED_DEFAULT)}
+
+def _apply_ib_state():
+    """Pushes the blocked sets into the two Mother Bar configs (always a NEW frozenset, never shared)."""
+    MB_CONFIG_A_V2["blocked_inside_bars"] = frozenset(_ib_blocked["a"])
+    MB_CONFIG_C["blocked_inside_bars"] = frozenset(_ib_blocked["c"])
+_apply_ib_state()
+
+def _ib_out_of_bounds(inside_count: int, cfg: dict) -> bool:
+    """True if this inside-bar count may NOT be traded for this config (range limits or Telegram block list)."""
+    return (inside_count < cfg["min_inside_bars"] or inside_count > cfg["max_inside_bars"]
+            or inside_count in cfg.get("blocked_inside_bars", ()))
+
+def _ib_encode(s) -> str:
+    return ",".join(str(x) for x in sorted(s)) or "none"
+
+def _ib_decode(v: str, default: set) -> set:
+    try:
+        v = str(v).strip().lower()
+        if v in ("none", ""):
+            return set()
+        return {int(x) for x in v.split(",") if x.strip() and int(x) in IB_ALL}
+    except Exception:
+        return set(default)
+
+def _save_ib_state(bot: str):
+    set_setting(f"{bot}_ib_blocked", _ib_encode(_ib_blocked[bot]))
+
+def ib_status_text(bot: str, note: str = "") -> str:
+    blocked = _ib_blocked[bot]
+    allowed = [n for n in IB_ALL if n not in blocked]
+    default = A_IB_BLOCKED_DEFAULT if bot == "a" else C_IB_BLOCKED_DEFAULT
+    lines = [f"\U0001f9f1 *BOT {bot.upper()} -- INSIDE-BAR COUNT FILTER*"]
+    if note:
+        lines.append(note)
+    lines += ["", "Counts: " + "  ".join(f"{n}{chr(0x26D4) if n in blocked else chr(0x2705)}" for n in IB_ALL),
+              f"Allowed: *{', '.join(map(str, allowed)) or 'none -- bot will never fire'}*",
+              f"Blocked: *{', '.join(map(str, sorted(blocked))) or 'none'}*", "",
+              f"Switch one count: `/{bot}_ib_<n>_on` (allow) / `/{bot}_ib_<n>_off` (block), n = 1-{MB_MAX_INSIDE_BARS}",
+              f"`/{bot}_ib_playbook` = default blocks ({', '.join(map(str, default))}) | `/{bot}_ib_all` = allow every count"
+              + (f" | `/a_ib_allowlist` = ONLY {', '.join(map(str, A_IB_ALLOWLIST_PRESET))} (forward-test preset)" if bot == "a" else "")]
+    return "\n".join(lines)
+
+def apply_playbook(bot: str) -> str:
+    """Applies the 2026-10-17 playbook for A or C and persists it. Returns a one-line summary."""
+    if bot == "a":
+        _a_trigger_state["momentum"] = False
+        set_setting("a_entry_momentum", "off")
+        for k in _FLIP_ENTRY_KEYS:
+            _a_flip_state[k] = False
+            set_setting(f"a_flip_{k}", "off")
+        _ib_blocked["a"] = set(A_IB_BLOCKED_DEFAULT)
+        _apply_a_trigger_state()
+        summary = "A: Momentum Break OFF, all flips OFF, inside-bar counts blocked: " + ", ".join(map(str, A_IB_BLOCKED_DEFAULT))
+    else:
+        _c_trigger_state["fib25"] = True; _c_trigger_state["close_break"] = True; _c_trigger_state["momentum"] = True
+        for k in ("fib25", "close_break", "momentum"):
+            set_setting(f"c_trigger_{k}", "on")
+        _c_flip_state["fib25"] = False; _c_flip_state["close_break"] = False; _c_flip_state["momentum"] = True
+        set_setting("c_flip_fib25", "off"); set_setting("c_flip_close_break", "off"); set_setting("c_flip_momentum", "on")
+        _ib_blocked["c"] = set(C_IB_BLOCKED_DEFAULT)
+        _apply_c_trigger_state()
+        summary = ("C: Fib25 + Close Break unflipped (core), Momentum Break = FLIPPED only (paper), inside-bar counts blocked: "
+                   + ", ".join(map(str, C_IB_BLOCKED_DEFAULT)))
+    _apply_ib_state(); _save_ib_state(bot)
+    return summary
+
+A_IB_COMMANDS = ({f"/a_ib_{n}_{s}" for n in IB_ALL for s in ("on", "off")}
+                 | {"/a_ib_status", "/a_ib_playbook", "/a_ib_all", "/a_ib_allowlist", "/a_playbook"})
+C_IB_COMMANDS = ({f"/c_ib_{n}_{s}" for n in IB_ALL for s in ("on", "off")}
+                 | {"/c_ib_status", "/c_ib_playbook", "/c_ib_all", "/c_playbook"})
+
+def _ib_menu(bot: str) -> list:
+    """Telegram setMyCommands entries for the inside-bar switches ('a' or 'c')."""
+    out = [{"command": f"{bot}_playbook", "description": f"{bot.upper()}: apply the 2026-10-17 playbook"},
+           {"command": f"{bot}_ib_status", "description": f"{bot.upper()}: inside-bar count filter status"},
+           {"command": f"{bot}_ib_playbook", "description": f"{bot.upper()}: default inside-bar blocks"},
+           {"command": f"{bot}_ib_all", "description": f"{bot.upper()}: allow every inside-bar count"}]
+    if bot == "a":
+        out.append({"command": "a_ib_allowlist", "description": "A: ONLY 4/6/10/12 inside bars (forward test)"})
+    for n in IB_ALL:
+        for sfx in ("on", "off"):
+            out.append({"command": f"{bot}_ib_{n}_{sfx}",
+                        "description": f"{bot.upper()}: {n} inside bar(s) {'ALLOW' if sfx == 'on' else 'BLOCK'}"})
+    return out
 
 def _trigger_key(trigger: str):
     t = str(trigger or "")
@@ -2536,6 +2695,8 @@ def entry_flip_status_text(bot: str, header_note: str = "") -> str:
     lines.append("")
     for k in _FLIP_ENTRY_KEYS:
         lines.append(f"\u2022 {_FLIP_LABELS[k]}: entry *{'ON' if entry[k] else 'OFF'}* | flip *{'ON' if flip[k] else 'OFF'}*")
+    lines.append("")
+    lines.append(f"\u2022 Inside-bar counts blocked: *{', '.join(map(str, sorted(_ib_blocked[bot]))) or 'none'}* (`/{bot}_ib_status`)")
     lines.append("")
     _tp2_txt = "TP2 = TP1 (unflipped Fib 25% keeps its 8x MB-range TP2)" if bot == "a" else f"TP2 = {FLIP_TP2_MULT_OF_TP1:.1f}x TP1 distance"
     lines.append(f"Flip = BUY\u2194SELL, SL = original {FLIP_SL_SOURCE}, TP1 = original SL, {_tp2_txt}. "
@@ -2764,7 +2925,7 @@ def find_mother_bar_signal(d: pd.DataFrame, cfg: dict = None):
         if not broken:
             # Still coiling. Only actionable if inside-bar count already
             # qualifies AND the break is happening right now, on the last bar.
-            if inside_count < cfg["min_inside_bars"] or inside_count > cfg["max_inside_bars"]:
+            if _ib_out_of_bounds(inside_count, cfg):
                 continue
             cur = d.iloc[last_idx]
             c, o = float(cur["close"]), float(cur["open"])
@@ -2794,7 +2955,7 @@ def find_mother_bar_signal(d: pd.DataFrame, cfg: dict = None):
         # same fresh-breakout case as above, just found via the "broken"
         # branch because the loop already recorded it.
         if break_idx == last_idx:
-            if inside_count < cfg["min_inside_bars"] or inside_count > cfg["max_inside_bars"]:
+            if _ib_out_of_bounds(inside_count, cfg):
                 continue
             cur = d.iloc[last_idx]
             if not _mb_trend_aligned(break_action, cur, metrics, cfg):
@@ -2815,7 +2976,7 @@ def find_mother_bar_signal(d: pd.DataFrame, cfg: dict = None):
         # Break happened earlier -- check for a Model 3 retracement entry
         # on the current bar, as long as the structure isn't stale yet.
         bars_since_break = last_idx - break_idx
-        if bars_since_break > cfg["max_age_bars"] or inside_count < cfg["min_inside_bars"] or inside_count > cfg["max_inside_bars"]:
+        if bars_since_break > cfg["max_age_bars"] or _ib_out_of_bounds(inside_count, cfg):
             continue
         cur = d.iloc[last_idx]
         atr_now = float(cur["atr"])
@@ -3106,6 +3267,7 @@ async def get_m1_dataframe(client: httpx.AsyncClient, now_wib: datetime):
         df = await fetch_timeframe_data(client, "1min", outputsize=300, now_wib=now_wib)
         if df is not None and len(df) >= MB_LOOKBACK_BARS + 3:
             _note_td_1min_fallback_call()
+            _gold_td_last["M1"] = {"df": df, "at": datetime.now(timezone.utc)}          # keeps /chart alive without the MT5 push
             return df, "TWELVE_DATA_FALLBACK"
         _note_td_1min_fallback_call()  # still counts against the cap even on a bad/empty response
     return None, "NO_DATA"
@@ -3266,6 +3428,8 @@ async def evaluate_control_mb_strategy(client: httpx.AsyncClient, now_wib: datet
 # Backward-compatible alias so any old internal status/command text can still
 # refer to Strategy C without resurrecting the old OCO engine.
 async def evaluate_breakout_strategy(client, market_df_5m, adx_15m_true, now_wib):
+    if market_df_5m is not None and len(market_df_5m) >= 30:
+        _gold_td_last["M5"] = {"df": market_df_5m, "at": datetime.now(timezone.utc)}   # keeps /chart alive without the MT5 push
     await evaluate_extreme_strategy(client, market_df_5m, now_wib)
 
 # =====================================================================
@@ -3612,6 +3776,416 @@ _LEVEL_COLORS = {"SWH": "#ef5350", "SWL": "#66bb6a", "RNGH": "#42a5f5", "RNGL": 
 _LEVEL_STYLES = {"SWH": "-", "SWL": "-", "RNGH": "--", "RNGL": "--", "RND0": ":", "RND5": ":"}
 
 
+# =====================================================================
+# CHART PATTERN LAYERS -- DISPLAY ONLY (2026-10-18)
+# Pattern recognition drawn on the Telegram /chart images of Bot A (gold M1), Bot C (gold M5) and Bot B (oil M5):
+#   pat = flags / wedges / triangles / pennants / rectangle      dbl = double top / double bottom
+#   hns = head & shoulders (and inverse)                         fvg = fair value gaps (unfilled part only)
+#   ob  = order blocks (bull / bear, tested or untested)         cdl = candlestick patterns (engulfing, hammer, stars, 3 soldiers/crows)
+#   swp = liquidity sweeps (BSL = a wick takes out swing highs / equal highs and closes back below; SSL = the same below lows)
+#         plus resting equal highs / equal lows (EQH / EQL) that have not been taken yet
+# NOTHING in this block is read by any trading engine: no signal, filter, stop or target depends on it. The functions only
+# take a price frame and return shapes to draw; every one is wrapped so a failure can only drop an overlay, never a trade.
+# Each layer has a Telegram switch (/pat_on|off, /dbl_on|off, /hns_on|off, /fvg_on|off, /ob_on|off, /cdl_on|off, /swp_on|off,
+# /layers, /layers_all_on|off). The switches are shared by all three bots' charts.
+# =====================================================================
+CHART_LAYER_KEYS = ("pat", "dbl", "hns", "fvg", "ob", "cdl", "swp")
+CHART_LAYER_LABELS = {"pat": "Flags / wedges / triangles / pennants", "dbl": "Double top / bottom",
+                      "hns": "Head & shoulders (+ inverse)", "fvg": "Fair value gaps", "ob": "Order blocks",
+                      "cdl": "Candlestick patterns", "swp": "Liquidity sweeps (BSL / SSL, EQH / EQL)"}
+CHART_LAYERS = {k: True for k in CHART_LAYER_KEYS}
+CHART_LAYER_COMMANDS = ({f"/{k}_{s}" for k in CHART_LAYER_KEYS for s in ("on", "off")}
+                        | {"/layers", "/layers_all_on", "/layers_all_off"})
+
+
+def _chart_layer_menu() -> list:
+    out = [{"command": "layers", "description": "Chart pattern overlays: status (display only)"},
+           {"command": "layers_all_on", "description": "Chart: ALL pattern overlays ON"},
+           {"command": "layers_all_off", "description": "Chart: ALL pattern overlays OFF"}]
+    for k in CHART_LAYER_KEYS:
+        out.append({"command": f"{k}_on", "description": f"Chart overlay ON: {CHART_LAYER_LABELS[k]}"[:100]})
+        out.append({"command": f"{k}_off", "description": f"Chart overlay OFF: {CHART_LAYER_LABELS[k]}"[:100]})
+    return out
+
+
+def chart_layers_status_text(note: str = "") -> str:
+    lines = ["\U0001f9ed *CHART PATTERN OVERLAYS (display only)*"]
+    if note:
+        lines.append(note)
+    lines.append("")
+    for k in CHART_LAYER_KEYS:
+        lines.append(f"\u2022 `{k}` {CHART_LAYER_LABELS[k]}: *{'ON' if CHART_LAYERS[k] else 'OFF'}* (`/{k}_on` / `/{k}_off`)")
+    lines += ["", "`/layers_all_on` / `/layers_all_off` switch everything. Overlays never affect signals, stops or targets.",
+              "Applies to the /chart of all three bots."]
+    return "\n".join(lines)
+
+
+def _cp_series(d: pd.DataFrame):
+    o = d["open"].astype(float).values; h = d["high"].astype(float).values
+    l = d["low"].astype(float).values; c = d["close"].astype(float).values
+    a = pd.to_numeric(d["atr"], errors="coerce").ffill().bfill().values.astype(float) if "atr" in d.columns else np.full(len(d), np.nan)
+    last = float(a[-1]) if len(a) and np.isfinite(a[-1]) and a[-1] > 0 else 0.0
+    a = np.where(np.isfinite(a) & (a > 0), a, last)
+    return o, h, l, c, a, last
+
+
+def _cp_double(h, l, c, ph, pl, atr, N, recent):
+    out = []
+    for pivs, top in ((ph, True), (pl, False)):
+        for a_ in range(len(pivs) - 1, 0, -1):
+            (i1, p1), (i2, p2) = pivs[a_ - 1], pivs[a_]
+            if N - 1 - i2 > recent or not (6 <= i2 - i1 <= 80) or abs(p1 - p2) > 0.5 * atr:
+                continue
+            if top:
+                neck = float(l[i1:i2 + 1].min()); depth = min(p1, p2) - neck
+                tail = c[i2 + 1:]; broke = bool((tail < neck).any()); dead = bool((tail > max(p1, p2) + 0.5 * atr).any())
+            else:
+                neck = float(h[i1:i2 + 1].max()); depth = neck - max(p1, p2)
+                tail = c[i2 + 1:]; broke = bool((tail > neck).any()); dead = bool((tail < min(p1, p2) - 0.5 * atr).any())
+            if depth < 1.2 * atr or dead:
+                continue
+            out.append({"kind": "DOUBLE_TOP" if top else "DOUBLE_BOTTOM", "p1": (i1, p1), "p2": (i2, p2), "neck": neck,
+                        "status": "confirmed" if broke else "forming"})
+            break
+    return out
+
+
+def _cp_hns(h, l, c, ph, pl, atr, N, recent):
+    out = []
+    for pivs, top in ((ph, True), (pl, False)):
+        for a_ in range(len(pivs) - 1, 1, -1):
+            (iL, pL), (iH, pH), (iR, pR) = pivs[a_ - 2], pivs[a_ - 1], pivs[a_]
+            if N - 1 - iR > recent or not (12 <= iR - iL <= 140):
+                continue
+            if top:
+                if pH - max(pL, pR) < 0.6 * atr:
+                    continue
+                s1 = l[iL:iH + 1]; s2 = l[iH:iR + 1]
+                iT1 = iL + int(s1.argmin()); iT2 = iH + int(s2.argmin()); T1, T2 = float(l[iT1]), float(l[iT2])
+                height = pH - (T1 + T2) / 2
+            else:
+                if min(pL, pR) - pH < 0.6 * atr:
+                    continue
+                s1 = h[iL:iH + 1]; s2 = h[iH:iR + 1]
+                iT1 = iL + int(s1.argmax()); iT2 = iH + int(s2.argmax()); T1, T2 = float(h[iT1]), float(h[iT2])
+                height = (T1 + T2) / 2 - pH
+            if height < 2.0 * atr or abs(pL - pR) > 0.4 * height:
+                continue
+            ratio = (iH - iL) / max(iR - iH, 1)
+            if not (0.4 <= ratio <= 2.5) or iT2 == iT1:
+                continue
+            slope = (T2 - T1) / (iT2 - iT1)
+            xs = np.arange(iR + 1, N)
+            neck = T1 + slope * (xs - iT1)
+            if len(xs):
+                broke = bool((c[iR + 1:] < neck).any()) if top else bool((c[iR + 1:] > neck).any())
+                dead = bool((c[iR + 1:] > pH + 0.3 * atr).any()) if top else bool((c[iR + 1:] < pH - 0.3 * atr).any())
+            else:
+                broke = dead = False
+            if dead:
+                continue
+            out.append({"kind": "HEAD_SHOULDERS" if top else "INV_HEAD_SHOULDERS",
+                        "pts": [(iL, pL), (iT1, T1), (iH, pH), (iT2, T2), (iR, pR)], "T1": T1, "iT1": iT1, "slope": slope,
+                        "status": "confirmed" if broke else "forming"})
+            break
+    return out
+
+
+def _cp_fvg(o, h, l, c, a, N, recent, per_side=3):
+    bull, bear = [], []
+    for i in range(2, N):
+        if N - 1 - i > recent:
+            continue
+        gap_min = 0.25 * a[i]
+        if l[i] > h[i - 2] and (l[i] - h[i - 2]) >= gap_min:
+            bot, top = float(h[i - 2]), float(l[i])
+            for j in range(i + 1, N):
+                top = min(top, float(l[j]))
+                if top <= bot:
+                    break
+            if top > bot and (top - bot) >= 0.5 * gap_min:
+                bull.append({"kind": "FVG_BULL", "x0": i - 1, "bot": bot, "top": top})
+        elif h[i] < l[i - 2] and (l[i - 2] - h[i]) >= gap_min:
+            bot, top = float(h[i]), float(l[i - 2])
+            for j in range(i + 1, N):
+                bot = max(bot, float(h[j]))
+                if bot >= top:
+                    break
+            if top > bot and (top - bot) >= 0.5 * gap_min:
+                bear.append({"kind": "FVG_BEAR", "x0": i - 1, "bot": bot, "top": top})
+    return bull[-per_side:] + bear[-per_side:]
+
+
+def _cp_ob(o, h, l, c, a, N, recent, per_side=2):
+    bull, bear, seen = [], [], set()
+    for i in range(7, N):
+        if N - 1 - i > recent:
+            continue
+        body = abs(c[i] - o[i])
+        if body < 1.4 * a[i]:
+            continue
+        up = c[i] > o[i] and c[i] > h[i - 6:i].max()
+        dn = c[i] < o[i] and c[i] < l[i - 6:i].min()
+        if not (up or dn):
+            continue
+        j = None
+        for q in range(i - 1, i - 7, -1):
+            if (up and c[q] < o[q]) or (dn and c[q] > o[q]):
+                j = q
+                break
+        if j is None or (j, up) in seen:
+            continue
+        seen.add((j, up))
+        lo_z, hi_z = float(l[j]), float(h[j])
+        if up:
+            if (c[i + 1:] < lo_z).any():
+                continue
+            tested = bool((l[i + 1:] <= hi_z).any())
+            bull.append({"kind": "OB_BULL", "x0": j, "lo": lo_z, "hi": hi_z, "tested": tested})
+        else:
+            if (c[i + 1:] > hi_z).any():
+                continue
+            tested = bool((h[i + 1:] >= lo_z).any())
+            bear.append({"kind": "OB_BEAR", "x0": j, "lo": lo_z, "hi": hi_z, "tested": tested})
+    return bull[-per_side:] + bear[-per_side:]
+
+
+def _cp_candles(o, h, l, c, a, N, first, skip_engulf=False, keep=14):
+    out = []
+    for i in range(max(2, first), N):
+        rng = h[i] - l[i]; body = abs(c[i] - o[i]); at = a[i]
+        if rng <= 0:
+            continue
+        lw = min(o[i], c[i]) - l[i]; uw = h[i] - max(o[i], c[i])
+        if not skip_engulf and rng >= 0.8 * at and body > abs(c[i - 1] - o[i - 1]):
+            if c[i] > o[i] and c[i - 1] < o[i - 1] and c[i] >= o[i - 1] and o[i] <= c[i - 1]:
+                out.append((i, "Engulf", True)); continue
+            if c[i] < o[i] and c[i - 1] > o[i - 1] and c[i] <= o[i - 1] and o[i] >= c[i - 1]:
+                out.append((i, "Engulf", False)); continue
+        if rng >= 0.8 * at and lw >= 2 * body and lw >= 0.6 * rng and max(o[i], c[i]) >= l[i] + 0.66 * rng:
+            out.append((i, "Hammer", True)); continue
+        if rng >= 0.8 * at and uw >= 2 * body and uw >= 0.6 * rng and min(o[i], c[i]) <= h[i] - 0.66 * rng:
+            out.append((i, "ShStar", False)); continue
+        b2, b1 = abs(c[i - 2] - o[i - 2]), abs(c[i - 1] - o[i - 1])
+        if b2 >= 0.6 * at and b1 <= 0.3 * b2 and body >= 0.6 * at:
+            if c[i - 2] < o[i - 2] and c[i] > o[i] and c[i] > (o[i - 2] + c[i - 2]) / 2:
+                out.append((i, "MornStar", True)); continue
+            if c[i - 2] > o[i - 2] and c[i] < o[i] and c[i] < (o[i - 2] + c[i - 2]) / 2:
+                out.append((i, "EveStar", False)); continue
+        ok3 = all(abs(c[k] - o[k]) >= 0.5 * a[k] for k in (i - 2, i - 1, i))
+        if ok3 and all(c[k] > o[k] and c[k] >= h[k] - 0.25 * (h[k] - l[k]) for k in (i - 2, i - 1, i)) and c[i] > c[i - 1] > c[i - 2]:
+            out.append((i, "3 Soldiers", True)); continue
+        if ok3 and all(c[k] < o[k] and c[k] <= l[k] + 0.25 * (h[k] - l[k]) for k in (i - 2, i - 1, i)) and c[i] < c[i - 1] < c[i - 2]:
+            out.append((i, "3 Crows", False)); continue
+    return out[-keep:]
+
+
+def _cp_sweep(o, h, l, c, a, ph, pl, N, recent, keep=3):
+    """Liquidity sweeps (display only). A resting level = a confirmed swing pivot. BSL sweep: a bar pokes above a swing high and
+    closes back below it (same bar, or the next bar closes back below) -> buy-side liquidity taken. SSL sweep: the mirror under a
+    swing low. A close beyond the level that is NOT taken back is a breakout, not a sweep. 'eq' = the swept level was an equal
+    high / low (another pivot within 0.2 ATR). Also returns resting equal highs / lows that nobody has taken yet."""
+    found = {}
+    for pivs, top in ((ph, True), (pl, False)):
+        for ip, p in pivs:
+            tol = 0.2 * a[ip]
+            eq = any(iq != ip and 3 <= abs(ip - iq) <= 120 and abs(p - q) <= tol for iq, q in pivs)   # equal level = a twin pivot within 0.2 ATR and 120 bars
+            for i in range(ip + 1, N):
+                ext = h[i] if top else l[i]
+                poke = (ext - p) if top else (p - ext)
+                if poke <= 0.03 * a[i]:
+                    continue                                    # did not take the level yet
+                closed_back = (c[i] < p) if top else (c[i] > p)
+                two_bar = False
+                if not closed_back and i + 1 < N:
+                    closed_back = (c[i + 1] < p) if top else (c[i + 1] > p)
+                    two_bar = closed_back
+                if closed_back and poke <= 2.5 * a[i] and (h[i] - l[i]) >= 0.5 * a[i] and N - 1 - i <= recent:
+                    key = (i, top)
+                    prev = found.get(key)
+                    better = prev is None or (p > prev["level"] if top else p < prev["level"])
+                    if better:
+                        found[key] = {"kind": "BSL" if top else "SSL", "ip": ip, "level": p, "x": i, "ext": float(ext),
+                                      "eq": bool(eq or (prev or {}).get("eq")), "two_bar": two_bar}
+                break                                           # level consumed: swept or broken out
+    sweeps = sorted(found.values(), key=lambda s: s["x"])[-keep:]
+    pools = []
+    for pivs, top in ((ph, True), (pl, False)):
+        for n1 in range(len(pivs) - 1, 0, -1):
+            (i1, p1), (i2, p2) = pivs[n1 - 1], pivs[n1]
+            if N - 1 - i2 > recent or not (3 <= i2 - i1 <= 120) or abs(p1 - p2) > 0.2 * a[i2]:
+                continue
+            lvl = max(p1, p2) if top else min(p1, p2)
+            tail_h = h[i2 + 1:]; tail_l = l[i2 + 1:]
+            taken = bool(len(tail_h)) and ((tail_h.max() > lvl + 0.03 * a[i2]) if top else (tail_l.min() < lvl - 0.03 * a[i2]))
+            if taken:
+                continue
+            pools.append({"kind": "EQH" if top else "EQL", "x0": i1, "level": float(lvl)})
+            break
+    return {"sweeps": sweeps, "pools": pools}
+
+
+def detect_chart_patterns(d_all: pd.DataFrame, prof: dict, window: int) -> dict:
+    """Display-only pattern scan on the full indicator frame. Returns {layer: result}; a failing layer is simply missing."""
+    res = {}
+    N = len(d_all)
+    if N < 30:
+        return res
+    o, h, l, c, a, atr = _cp_series(d_all)
+    if atr <= 0:
+        return res
+    recent = max(int(window * 1.6), 80)
+    first = max(N - window, 0)
+    k = 4 if prof.get("tf") == "M1" else 3
+    try:
+        ph, pl = _rg_pivots(pd.DataFrame({"high": h, "low": l}), k)
+    except Exception as e:
+        logging.warning(f"[CHART PATTERNS] pivots failed: {e}")
+        ph, pl = [], []
+    steps = (("pat", lambda: _rg_detect_pattern(d_all)),
+             ("dbl", lambda: _cp_double(h, l, c, ph, pl, atr, N, recent)),
+             ("hns", lambda: _cp_hns(h, l, c, ph, pl, atr, N, recent)),
+             ("fvg", lambda: _cp_fvg(o, h, l, c, a, N, recent)),
+             ("ob", lambda: _cp_ob(o, h, l, c, a, N, recent)),
+             ("cdl", lambda: _cp_candles(o, h, l, c, a, N, first, skip_engulf=bool(prof.get("oil")))),
+             ("swp", lambda: _cp_sweep(o, h, l, c, a, ph, pl, N, recent)))
+    for key, fn in steps:
+        if not CHART_LAYERS.get(key, False):
+            continue
+        try:
+            res[key] = fn()
+        except Exception as e:
+            logging.warning(f"[CHART PATTERNS] {key} failed: {e}")
+    return res
+
+
+def chart_pattern_summary(d_all: pd.DataFrame, prof: dict) -> str:
+    """One caption line for the layers that found something (display only)."""
+    try:
+        res = detect_chart_patterns(d_all, prof, prof["bars"])
+    except Exception:
+        return ""
+    parts = []
+    pat = res.get("pat")
+    if pat:
+        parts.append(pat["name"].replace("_", " ").title())
+    for p in res.get("dbl") or []:
+        parts.append(f"{p['kind'].replace('_', ' ').title()} ({p['status']})")
+    for p in res.get("hns") or []:
+        parts.append(f"{p['kind'].replace('_', ' ').title()} ({p['status']})")
+    fv = res.get("fvg") or []
+    if fv:
+        parts.append(f"FVG {sum(1 for x in fv if x['kind'] == 'FVG_BULL')} bull / {sum(1 for x in fv if x['kind'] == 'FVG_BEAR')} bear open")
+    ob = res.get("ob") or []
+    if ob:
+        parts.append("OB " + ", ".join(f"{'bull' if x['kind'] == 'OB_BULL' else 'bear'} {x['lo']:.2f}-{x['hi']:.2f}" + (" tested" if x["tested"] else "") for x in ob[-2:]))
+    cd = res.get("cdl") or []
+    if cd:
+        N = len(d_all); i, nm, _ = cd[-1]
+        parts.append(f"Candle: {nm} ({N - 1 - i} bars ago)")
+    sw = res.get("swp") or {}
+    if sw.get("sweeps"):
+        N = len(d_all); s = sw["sweeps"][-1]
+        parts.append(f"{s['kind']} sweep{' of equal ' + ('highs' if s['kind'] == 'BSL' else 'lows') if s['eq'] else ''} at {s['level']:.2f} ({N - 1 - s['x']} bars ago)")
+    if sw.get("pools"):
+        parts.append("Resting " + ", ".join(f"{p['kind']} {p['level']:.2f}" for p in sw["pools"]))
+    return ("\nPatterns: " + " | ".join(parts)) if parts else "\nPatterns: none detected"
+
+
+def _draw_pattern_layers(ax, d_all: pd.DataFrame, M: int, prof: dict, y_lo: float, y_hi: float, right: float, is_oil: bool):
+    """Draws the display-only overlays. chart x = full-frame index - (N - M). Never raises."""
+    try:
+        from matplotlib.patches import Rectangle
+        N = len(d_all)
+        off = N - M
+        res = detect_chart_patterns(d_all, prof, M)
+        o, h, l, c, a, atr = _cp_series(d_all)
+        X = lambda i: i - off
+        vis = lambda lo, hi: not (hi < y_lo or lo > y_hi)
+        # --- flags / wedges / triangles / pennants (oil draws its own via the regime overlay) ---
+        pat = res.get("pat")
+        if pat and not is_oil:
+            poff = pat["start_full"] - off
+            xa = max(pat["x0"] + poff, 0)
+            xs = np.array([xa, M + 1.0])
+            for sl_, b_ in ((pat["su"], pat["bu"]), (pat["sl"], pat["bl"])):
+                ax.plot(xs, sl_ * (xs - poff) + b_, color="#ce93d8", linewidth=1.4, linestyle="-.", alpha=0.95)
+            last_c = float(c[-1]); upn = pat["up_now"]; lon = pat["lo_now"]
+            st = "broke up" if last_c > upn else ("broke down" if last_c < lon else "inside")
+            ax.text(max(xa, 1), min(max(upn, lon) , y_hi), f"{pat['name'].replace('_', ' ')} ({st})", color="#ce93d8", fontsize=7.5, va="bottom", ha="left")
+        # --- fair value gaps (unfilled part) ---
+        for g in res.get("fvg") or []:
+            if not vis(g["bot"], g["top"]):
+                continue
+            col = "#26a69a" if g["kind"] == "FVG_BULL" else "#ef5350"
+            x0 = max(X(g["x0"]), -0.5)
+            ax.add_patch(Rectangle((x0, g["bot"]), right - 1 - x0, g["top"] - g["bot"], facecolor=col, alpha=0.14, edgecolor=col, linewidth=0.6, linestyle=":"))
+            ax.text(x0 + 0.3, g["top"], "FVG", color=col, fontsize=6.5, va="top", ha="left", alpha=0.9)
+        # --- order blocks ---
+        for ob in res.get("ob") or []:
+            if not vis(ob["lo"], ob["hi"]):
+                continue
+            col = "#00bfa5" if ob["kind"] == "OB_BULL" else "#ff7043"
+            x0 = max(X(ob["x0"]), -0.5)
+            ax.add_patch(Rectangle((x0, ob["lo"]), right - 1 - x0, ob["hi"] - ob["lo"], facecolor=col, alpha=0.12 if ob["tested"] else 0.24,
+                                   edgecolor=col, linewidth=0.9, linestyle="--"))
+            ax.text(right - 1.2, ob["hi"] if ob["kind"] == "OB_BEAR" else ob["lo"], ("OB bull" if ob["kind"] == "OB_BULL" else "OB bear") + (" (tested)" if ob["tested"] else ""),
+                    color=col, fontsize=6.8, va="bottom" if ob["kind"] == "OB_BEAR" else "top", ha="right")
+        # --- double top / bottom ---
+        for p in res.get("dbl") or []:
+            top = p["kind"] == "DOUBLE_TOP"
+            col = "#ffab91" if top else "#80deea"
+            (i1, p1), (i2, p2) = p["p1"], p["p2"]
+            ax.plot([X(i1), X(i2)], [p1, p2], color=col, linewidth=1.1, linestyle=":", marker="o", markersize=4)
+            if vis(p["neck"], p["neck"]):
+                ax.hlines(p["neck"], max(X(i1), 0), right - 1, colors=col, linestyles="--", linewidth=1.0)
+                ax.text(max(X(i2), 1), p["neck"], f"{'Double top' if top else 'Double bottom'} neckline {p['neck']:.2f} ({p['status']})", color=col, fontsize=7,
+                        va="top" if top else "bottom", ha="left")
+        # --- head & shoulders ---
+        for p in res.get("hns") or []:
+            top = p["kind"] == "HEAD_SHOULDERS"
+            col = "#f48fb1" if top else "#a5d6a7"
+            pts = p["pts"]
+            ax.plot([X(i) for i, _ in pts], [v for _, v in pts], color=col, linewidth=1.2, alpha=0.9)
+            x_a = X(p["iT1"]); xs = np.array([x_a, right - 1.0])
+            ys = p["T1"] + p["slope"] * (xs + off - p["iT1"])
+            ax.plot(xs, ys, color=col, linewidth=1.0, linestyle="--")
+            iH, pH = pts[2]
+            for (i, v), nm in zip((pts[0], pts[2], pts[4]), ("L", "Head", "R")):
+                ax.text(X(i), v, nm, color=col, fontsize=7, ha="center", va="bottom" if top else "top")
+            ax.text(X(iH), pH + (atr * 0.9 if top else -atr * 0.9), f"{'H&S' if top else 'Inv H&S'} ({p['status']})", color=col, fontsize=7.5, ha="center",
+                    va="bottom" if top else "top", fontweight="bold")
+        # --- liquidity sweeps + resting equal highs / lows ---
+        _sw = res.get("swp") or {}
+        for p in _sw.get("pools") or []:
+            if not vis(p["level"], p["level"]):
+                continue
+            col = "#ffe082" if p["kind"] == "EQH" else "#81d4fa"
+            ax.hlines(p["level"], max(X(p["x0"]), 0), right - 1, colors=col, linestyles=(0, (1, 3)), linewidth=1.0, alpha=0.9)
+            ax.text(max(X(p["x0"]), 0) + 0.3, p["level"], p["kind"], color=col, fontsize=6.8, va="bottom" if p["kind"] == "EQH" else "top", ha="left")
+        for s in _sw.get("sweeps") or []:
+            bsl = s["kind"] == "BSL"
+            col = "#ffca28" if bsl else "#29b6f6"
+            xs_, xi = max(X(s["ip"]), 0), X(s["x"])
+            if xi < 0 or not vis(s["level"], s["ext"]):
+                continue
+            ax.hlines(s["level"], xs_, xi, colors=col, linestyles=":", linewidth=1.1)
+            y_m = s["ext"] + atr * 0.25 if bsl else s["ext"] - atr * 0.25
+            ax.scatter([xi], [y_m], marker="v" if bsl else "^", s=46, color=col, zorder=6)
+            tag = ("BSL sweep" if bsl else "SSL sweep") + ((" (EQH)" if bsl else " (EQL)") if s["eq"] else "")
+            ax.text(xi, y_m + (atr * 0.3 if bsl else -atr * 0.3), tag, color=col, fontsize=6.3, ha="center", va="bottom" if bsl else "top", fontweight="bold")
+        # --- candlestick patterns ---
+        for i, nm, bullish in res.get("cdl") or []:
+            x = X(i)
+            if x < 0:
+                continue
+            col = "#69f0ae" if bullish else "#ff8a80"
+            y = l[i] - atr * 0.25 if bullish else h[i] + atr * 0.25
+            ax.text(x, y, nm, color=col, fontsize=6.3, ha="center", va="top" if bullish else "bottom", rotation=90 if len(nm) > 6 else 0)
+    except Exception as e:
+        logging.warning(f"[CHART PATTERNS] draw failed: {e}")
+
+
 def _chart_indicators(df: pd.DataFrame, prof: dict) -> pd.DataFrame:
     return _eng_indicators(df) if prof.get("oil") else _extreme_indicators(df, MB_CONFIG_C)
 
@@ -3691,6 +4265,8 @@ def render_chart_png(df: pd.DataFrame, bars: int = None, signal: dict = None, pr
         except Exception as e:
             logging.warning(f"[CHART] marker query failed: {e}")
 
+    _draw_pattern_layers(ax, d_all, len(d), prof, y_lo, y_hi, right, is_oil)      # display-only overlays (see CHART PATTERN LAYERS)
+
     if signal:
         x0 = len(d) - 1
         lines = [("entry", "#eceff1", "Entry"), ("sl", "#ff5252", "SL"), ("tp1", "#69f0ae", "TP1")]
@@ -3727,14 +4303,14 @@ def render_chart_png(df: pd.DataFrame, bars: int = None, signal: dict = None, pr
                 N, M = len(d_all), len(d)
                 pat = rg.get("pattern")
                 ptxt = "no pattern"
-                if pat:
+                if CHART_LAYERS["pat"] and pat:
                     off = pat["start_full"] - (N - M)                 # chart x = window x + off
                     xa = max(pat["x0"] + off, 0)
                     xs = np.array([xa, M + 1.0])
                     for sl_, b_ in ((pat["su"], pat["bu"]), (pat["sl"], pat["bl"])):
                         ax.plot(xs, sl_ * (xs - off) + b_, color="#ce93d8", linewidth=1.4, linestyle="-.", alpha=0.95)
                     ptxt = f"{pat['name']} ({rg['pattern_state']}, {pat['width_atr']:.1f} ATR)"
-                elif rg.get("box"):
+                elif CHART_LAYERS["pat"] and rg.get("box"):
                     bx = rg["box"]
                     for v in (bx["hi"], bx["lo"]):
                         ax.hlines(v, max(M - RG_BOX_BARS, 0), M + 1, colors="#ce93d8", linestyles="-.", linewidth=1.2)
@@ -3750,6 +4326,8 @@ def render_chart_png(df: pd.DataFrame, bars: int = None, signal: dict = None, pr
     else:
         foot = (f"Lines: swing H/L ({prof['swing']} bars), range H/L, round numbers every {prof['grid']:g}. "
                 "Dash-dot purple = Mother Bar high/low. Times = MT5 server time.")
+    if any(CHART_LAYERS.values()):
+        foot += " | Pattern overlays (FVG, OB, H&S, double top/bottom, flags/wedges, candles, liquidity sweeps) are display only: /layers"
     fig.text(0.01, 0.005, foot, color="#78909c", fontsize=6.5)
     fig.tight_layout(rect=(0, 0.02, 1, 1))
     buf = io.BytesIO()
@@ -3782,7 +4360,8 @@ def _oil_chart_caption(df: pd.DataFrame, extra: str = "", prof: dict = None) -> 
             mode_line = f"\nMode: {rg['mode']} -- {rg['mode_reason']}" if rg.get("ok") else ""
         except Exception:
             mode_line = ""
-    return (extra + f"Close {price:.2f} | ATR {atr:.2f}\nNearest support: {fmt(below)}\nNearest resistance: {fmt(above)}{mode_line}")[:1000]
+    pat_line = chart_pattern_summary(d, prof) if any(CHART_LAYERS.values()) else ""
+    return (extra + f"Close {price:.2f} | ATR {atr:.2f}\nNearest support: {fmt(below)}\nNearest resistance: {fmt(above)}{mode_line}{pat_line}")[:1000]
 
 
 async def send_telegram_photo(client: httpx.AsyncClient, png: bytes, caption: str, chat_id: str, bot_token: str):
@@ -3823,8 +4402,19 @@ async def send_gold_chart(client: httpx.AsyncClient, chat_id: str, bot_token: st
         prof = CHART_PROFILES["GOLD_M1" if which == "A" else "GOLD_M5"]
         if df is None:
             df = (mt5_market_cache_m1 if which == "A" else mt5_market_cache).get("df")
+            if df is None or len(df) < 30:
+                # 2026-10-18: fall back to the Twelve Data bars the scanner last fetched (no extra API call)
+                _td = _gold_td_last["M1" if which == "A" else "M5"]
+                if _td and _td.get("df") is not None and len(_td["df"]) >= 30:
+                    df = _td["df"]
+                    _age = (datetime.now(timezone.utc) - _td["at"]).total_seconds() / 60.0
+                    extra_caption = (extra_caption + "\n" if extra_caption else "") + (
+                        f"Source: Twelve Data fallback ({_age:.0f} min old) -- the MT5 EA is not pushing gold {prof['tf']} bars, "
+                        f"so candle times are Twelve Data time, not MT5 server time.\n")
         if df is None or len(df) < 30:
-            return f"No gold {prof['tf']} data yet -- the MT5 EA has not pushed {prof['tf']} bars (Twelve Data fallback is not charted)."
+            return (f"No gold {prof['tf']} data yet -- the MT5 EA has not pushed {prof['tf']} bars and the scanner has not fetched "
+                    f"Twelve Data bars since the last restart (retry in 1-5 min). For live-feed charts the EA must POST gold "
+                    f"{prof['tf']} bars (timeframe \"{prof['tf']}\", symbol not containing CLS/OIL/WTI/XTI) to /mt5-market-data.")
         png = await asyncio.to_thread(render_chart_png, df, prof["bars"], signal, prof)
         if not png:
             return "Chart could not be drawn. Add `matplotlib` to requirements.txt on Render and redeploy."
@@ -4269,6 +4859,7 @@ async def evaluate_engulfing_oil(client: httpx.AsyncClient, now_wib: datetime, d
             action, m = "HOLD", dict(m_r, reason=(gate["reason"] if gate else m_r.get("reason", "")))
     else:
         action, m = action_c, m_c
+    action, m = _eng_playbook_filter(action, m)     # PLAYBOOK 2026-10-17 (direction lock + size / ADX / body gates)
     _eng_state["last_bar"] = m.get("bar_time")
     _eng_state["last_reason"] = f"[{ENG_RULESET}/{rg.get('mode', '?')}] " + m.get("reason", "")
     # Shadow layer: log every engulfing candidate with context + regime tags, settle older ones. Cannot affect trading.
@@ -4558,7 +5149,9 @@ def build_oil_status_text() -> str:
         pass
     lines += [f"Signals today: *{_eng_state['trades_today']}*", f"Last scan: {_eng_state['last_reason']}", "",
               f"Rules: range >= {ENG_MIN_RANGE_ATR} ATR, engulfed body <= {ENG_MAX_BODY_RATIO*100:.0f}%, SL = engulfing extreme, TP = {ENG_TP_RANGE_MULT}x range beyond it. "
-              f"Stack needs ADX >= {ENG_STACK_ADX_MIN:.0f}, DI + MA40 slope agreeing.", "",
+              f"Stack needs ADX >= {ENG_STACK_ADX_MIN:.0f}, DI + MA40 slope agreeing.",
+              f"Playbook: direction *{OIL_DIRECTION_MODE}* | gates *{'ON' if _eng_pb['on'] else 'OFF'}* (size <= {ENG_PB_MAX_RANGE_ATR} ATR {'on' if _eng_pb['size'] else 'off'}, "
+              f"ADX <= {ENG_PB_MAX_ADX} {'on' if _eng_pb['adx'] else 'off'}, body band {'on' if _eng_pb['body'] else 'off'}) -- /b_pb_status", "",
               get_macro_status_line()]
     return "\n".join(lines)
 
@@ -5251,7 +5844,7 @@ async def lifespan(app: FastAPI):
     CONTROL_DIRECTION_MODE = get_setting("control_direction_mode", CONTROL_DIRECTION_MODE)
     OIL_DIRECTION_MODE = get_setting("oil_direction_mode", OIL_DIRECTION_MODE)
     if OIL_DIRECTION_MODE not in OIL_DIRECTION_MODES:
-        OIL_DIRECTION_MODE = "BOTH"
+        OIL_DIRECTION_MODE = "BUY_ONLY"
     ENG_RULESET = get_setting("eng_ruleset", ENG_RULESET)
     if ENG_RULESET not in ENG_RULESETS:
         ENG_RULESET = "CLASSIC"
@@ -5285,6 +5878,20 @@ async def lifespan(app: FastAPI):
         _c_flip_state[_key] = get_setting(f"c_flip_{_key}", "on" if _c_flip_state[_key] else "off") == "on"
     _apply_a_trigger_state()
     logging.info(f"[SETTINGS] Restored A entries {_a_trigger_state} | A flips {_a_flip_state} | C flips {_c_flip_state}")
+    # PLAYBOOK 2026-10-17: restore the inside-bar blocks and Bot B gates, then run the one-time migration.
+    for _b in ("a", "c"):
+        _ib_blocked[_b] = _ib_decode(get_setting(f"{_b}_ib_blocked", _ib_encode(_ib_blocked[_b])), _ib_blocked[_b])
+    _apply_ib_state()
+    for _k in _eng_pb:
+        _eng_pb[_k] = get_setting(f"eng_pb_{_k}", "on" if _eng_pb[_k] else "off") == "on"
+    if get_setting("playbook_applied", "") != PLAYBOOK_VERSION:
+        _pb_log = [apply_playbook("a"), apply_playbook("c"), apply_playbook_b()]
+        set_setting("playbook_applied", PLAYBOOK_VERSION)
+        logging.info(f"[PLAYBOOK {PLAYBOOK_VERSION}] one-time migration applied -- " + " | ".join(_pb_log))
+    logging.info(f"[SETTINGS] Inside-bar blocks A={sorted(_ib_blocked['a'])} C={sorted(_ib_blocked['c'])} | B direction={OIL_DIRECTION_MODE} gates={_eng_pb}")
+    for _k in CHART_LAYER_KEYS:
+        CHART_LAYERS[_k] = get_setting(f"chart_layer_{_k}", "on") != "off"
+    logging.info(f"[SETTINGS] Chart pattern layers (display only): {CHART_LAYERS}")
     if not EXPERIMENTAL_TELEGRAM_BOT_TOKEN or not EXPERIMENTAL_TELEGRAM_CHAT_ID:
         logging.warning("[A/B] Experimental Telegram credentials are not configured; experimental signals will still be logged to DB but Telegram alerts will be skipped.")
     if APP_URL:
@@ -5314,7 +5921,7 @@ async def lifespan(app: FastAPI):
                         {"command":"live_a","description":"Send A's signals to live MT5"},
                         {"command":"live_b","description":"Send B's signals to live MT5"},
                         {"command":"live_c","description":"Send C's signals to live MT5"}
-                    ] + _flip_menu("a")})
+                    ] + _flip_menu("a") + _ib_menu("a") + _chart_layer_menu()})
                 if EXPERIMENTAL_TELEGRAM_BOT_TOKEN:
                     webhook_b = f"{APP_URL.rstrip('/')}/telegram-webhook-b"
                     set_b = f"https://api.telegram.org/bot{EXPERIMENTAL_TELEGRAM_BOT_TOKEN}/setWebhook"
@@ -5331,6 +5938,20 @@ async def lifespan(app: FastAPI):
                         {"command":"compare","description":"Compare A vs B (oil engulfing) vs C"},
                         {"command":"b_both","description":"Direction: BUY and SELL engulfing"},
                         {"command":"b_ma40","description":"Direction: one way only, decided by MA40"},
+                        {"command":"b_buyonly","description":"Direction lock: BUY engulfing only"},
+                        {"command":"b_sellonly","description":"Direction lock: SELL engulfing only"},
+                        {"command":"b_trend","description":"Trend following: BUY above MA40, SELL below"},
+                        {"command":"b_playbook","description":"Apply playbook: BUY only + all gates ON"},
+                        {"command":"b_pb_status","description":"Playbook gates status"},
+                        {"command":"b_pb_on","description":"All playbook gates ON"},
+                        {"command":"b_pb_off","description":"All playbook gates OFF"},
+                        {"command":"b_size_on","description":"Size cap (<=1.58 ATR) ON"},
+                        {"command":"b_size_off","description":"Size cap OFF"},
+                        {"command":"b_adx_on","description":"ADX cap (<=51.4) ON"},
+                        {"command":"b_adx_off","description":"ADX cap OFF"},
+                        {"command":"b_body_on","description":"Engulfed-body dead band (26-43%) ON"},
+                        {"command":"b_body_off","description":"Engulfed-body dead band OFF"},
+                        *_chart_layer_menu(),
                         {"command":"macro","description":"Gold macro context (yields, USD, COT)"},
                         {"command":"live_a","description":"Send A's signals to live MT5"},
                         {"command":"live_b","description":"Send B's signals to live MT5"},
@@ -5369,7 +5990,7 @@ async def lifespan(app: FastAPI):
                         {"command":"live_a","description":"Send A's signals to live MT5"},
                         {"command":"live_b","description":"Send B's signals to live MT5"},
                         {"command":"live_c","description":"Send C's signals to live MT5"}
-                    ] + _flip_menu("c")})
+                    ] + _flip_menu("c") + _ib_menu("c") + _chart_layer_menu()})
         except Exception as e:
             logging.error(f"[AUTO WEBHOOK SETUP ERROR] Failed: {e}")
 
@@ -5826,9 +6447,9 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
         if not sender_chat_id or not raw_text: return {"status": "ignored"}
 
         # Each Telegram bot has its own command surface. Bot B is read-only/paper-only.
-        CONTROL_COMMANDS = {"/start", "/help", "/status", "/stats", "/pips", "/logs", "/analyze", "/pause", "/resume", "/oneway_on", "/oneway_off", "/both", "/macro", "/live_a", "/live_b", "/live_c", "/compare", "/chart"} | A_ENTRY_COMMANDS | A_FLIP_COMMANDS
-        EXPERIMENTAL_COMMANDS = {"/start", "/help", "/status", "/stats", "/pips", "/analyze", "/compare", "/last", "/b_both", "/b_ma40", "/b_classic", "/b_regime", "/b_confluence", "/regime", "/whatif", "/ctx", "/chart", "/macro", "/live_a", "/live_b", "/live_c"}
-        BREAKOUT_COMMANDS = {"/start", "/help", "/status", "/stats", "/last", "/pips", "/analyze", "/c_both", "/c_buyonly", "/c_sellonly", "/macro", "/live_a", "/live_b", "/live_c", "/c_fib25_on", "/c_fib25_off", "/c_fib50_on", "/c_fib50_off", "/c_fib618_on", "/c_fib618_off", "/c_fib75_on", "/c_fib75_off", "/c_closebreak_on", "/c_closebreak_off", "/c_momentum_on", "/c_momentum_off", "/compare", "/chart"} | C_FLIP_COMMANDS
+        CONTROL_COMMANDS = {"/start", "/help", "/status", "/stats", "/pips", "/logs", "/analyze", "/pause", "/resume", "/oneway_on", "/oneway_off", "/both", "/macro", "/live_a", "/live_b", "/live_c", "/compare", "/chart"} | A_ENTRY_COMMANDS | A_FLIP_COMMANDS | A_IB_COMMANDS | CHART_LAYER_COMMANDS
+        EXPERIMENTAL_COMMANDS = {"/start", "/help", "/status", "/stats", "/pips", "/analyze", "/compare", "/last", "/b_both", "/b_ma40", "/b_classic", "/b_regime", "/b_confluence", "/regime", "/whatif", "/ctx", "/chart", "/macro", "/live_a", "/live_b", "/live_c"} | B_PLAYBOOK_COMMANDS | CHART_LAYER_COMMANDS
+        BREAKOUT_COMMANDS = {"/start", "/help", "/status", "/stats", "/last", "/pips", "/analyze", "/c_both", "/c_buyonly", "/c_sellonly", "/macro", "/live_a", "/live_b", "/live_c", "/c_fib25_on", "/c_fib25_off", "/c_fib50_on", "/c_fib50_off", "/c_fib618_on", "/c_fib618_off", "/c_fib75_on", "/c_fib75_off", "/c_closebreak_on", "/c_closebreak_off", "/c_momentum_on", "/c_momentum_off", "/compare", "/chart"} | C_FLIP_COMMANDS | C_IB_COMMANDS | CHART_LAYER_COMMANDS
         allowed = BREAKOUT_COMMANDS if bot_role == "breakout" else (EXPERIMENTAL_COMMANDS if bot_role == "experimental" else CONTROL_COMMANDS)
         if raw_text not in allowed:
             return {"status": "ignored", "reason": "command_not_available_for_this_bot"}
@@ -5872,6 +6493,11 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                         "• `/c_flip_status` - Per-entry ON/OFF + FLIP status\n"
                         "• `/chart` - Gold M5 chart: candles, EMA9/21, S/R levels (swing, range, round numbers)\n"
                         "• `/c_flip_<entry>_on` / `_off` - Flip an entry (fib25, fib50, fib618, fib75, closebreak, momentum)\n"
+                        "• `/c_ib_status` - Inside-bar count filter status\n"
+                        "• `/c_ib_<n>_on` / `_off` - Allow / block n inside bars (n = 1-12)\n"
+                        "• `/c_ib_playbook` / `/c_ib_all` - Default blocks / allow all\n"
+                        "• `/c_playbook` - Re-apply the 2026-10-17 playbook for C\n"
+                        "• `/layers` - Chart pattern overlays status (display only); `/pat_on|off` `/dbl_on|off` `/hns_on|off` `/fvg_on|off` `/ob_on|off` `/cdl_on|off` `/swp_on|off`, `/layers_all_on|off`\n"
                         "• `/compare` - A vs B vs C dashboard\n"
                         "• `/live_a` / `/live_b` / `/live_c` - Switch which bot's signals reach live MT5\n"
                         "• `/macro` - Macro context for gold (real yields, USD, COT positioning)\n"
@@ -5896,6 +6522,15 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                         "• `/compare` - A vs B vs C dashboard\n"
                         "• `/b_both` - Trade engulfing in both directions\n"
                         "• `/b_ma40` - One direction only: BUY above MA40, SELL below MA40\n"
+                        "• `/b_buyonly` / `/b_sellonly` - Direction lock (default: BUY only)\n"
+                        "• `/b_trend` - Trend following direction (same as /b_ma40)\n"
+                        "• `/b_playbook` - Apply playbook: BUY only + size/ADX/body gates ON\n"
+                        "• `/b_pb_status` - Show direction + gates status\n"
+                        "• `/b_pb_on` / `/b_pb_off` - All three gates on/off\n"
+                        "• `/b_size_on|off` - Size cap (range <= 1.58 ATR)\n"
+                        "• `/b_adx_on|off` - ADX cap (<= 51.4, bot's logged M5 ADX)\n"
+                        "• `/b_body_on|off` - Engulfed-body dead band (26-43%)\n"
+                        "• `/layers` - Chart pattern overlays status (display only); `/pat_on|off` `/dbl_on|off` `/hns_on|off` `/fvg_on|off` `/ob_on|off` `/cdl_on|off` `/swp_on|off`, `/layers_all_on|off`\n"
                         "• `/live_a` / `/live_b` / `/live_c` - Switch which bot's signals reach live MT5\n"
                         "• `/macro` - Gold macro context\n"
                         "• `/help` - This menu\n\n"
@@ -5915,6 +6550,11 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                         "• `/chart` - Gold M1 chart: candles, EMA9/21, S/R levels (swing, range, round numbers)\n"
                         "• `/a_<entry>_on` / `_off` - Entry ON/OFF (fib25, fib50, fib618, fib75, closebreak, momentum)\n"
                         "• `/a_flip_<entry>_on` / `_off` - Flip that entry (BUY\u2194SELL, SL\u2194TP1; A: TP2 = TP1)\n"
+                        "• `/a_ib_status` - Inside-bar count filter status\n"
+                        "• `/a_ib_<n>_on` / `_off` - Allow / block n inside bars (n = 1-12)\n"
+                        "• `/a_ib_playbook` / `/a_ib_all` / `/a_ib_allowlist` - Default blocks / allow all / only 4-6-10-12\n"
+                        "• `/a_playbook` - Re-apply the 2026-10-17 playbook for A\n"
+                        "• `/layers` - Chart pattern overlays status (display only); `/pat_on|off` `/dbl_on|off` `/hns_on|off` `/fvg_on|off` `/ob_on|off` `/cdl_on|off` `/swp_on|off`, `/layers_all_on|off`\n"
                         "• `/pause` - 🚨 Emergency kill switch (stops ALL strategies, including live execution)\n"
                         "• `/resume` - 🟢 Re-enable auto-trading\n"
                          "• `/oneway_on` - Dynamic 1H direction ON\n"
@@ -6009,6 +6649,43 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                     f"Active triggers: {', '.join(active) if active else '_none -- C will never fire until at least one is on_'}"
                 )
 
+            elif (_ibm := re.fullmatch(r"/(a|c)_ib_(\d{1,2})_(on|off)", raw_text)) and (
+                (_ibm.group(1) == "a" and bot_role == "control") or (_ibm.group(1) == "c" and bot_role == "breakout")
+            ):
+                _ib_bot, _ib_n, _ib_on = _ibm.group(1), int(_ibm.group(2)), _ibm.group(3) == "on"
+                if _ib_n not in IB_ALL:
+                    await send_reply(f"\u26a0\ufe0f Inside-bar count must be 1-{MB_MAX_INSIDE_BARS}.")
+                else:
+                    if _ib_on:
+                        _ib_blocked[_ib_bot].discard(_ib_n)
+                    else:
+                        _ib_blocked[_ib_bot].add(_ib_n)
+                    _apply_ib_state(); _save_ib_state(_ib_bot)
+                    await send_reply(ib_status_text(_ib_bot, f"\u2699\ufe0f *{_ib_n} inside bar(s)* is now *{'ALLOWED' if _ib_on else 'BLOCKED'}* for Strategy {_ib_bot.upper()}."))
+
+            elif raw_text in ("/a_ib_status", "/a_ib_playbook", "/a_ib_all", "/a_ib_allowlist", "/a_playbook",
+                              "/c_ib_status", "/c_ib_playbook", "/c_ib_all", "/c_playbook") and bot_role == ("control" if raw_text.startswith("/a") else "breakout"):
+                _pb_bot = raw_text[1]
+                _pb_note = ""
+                if raw_text.endswith("_ib_playbook"):
+                    _ib_blocked[_pb_bot] = set(A_IB_BLOCKED_DEFAULT if _pb_bot == "a" else C_IB_BLOCKED_DEFAULT)
+                    _apply_ib_state(); _save_ib_state(_pb_bot)
+                    _pb_note = "\u2699\ufe0f Default inside-bar blocks restored."
+                elif raw_text.endswith("_ib_all"):
+                    _ib_blocked[_pb_bot] = set()
+                    _apply_ib_state(); _save_ib_state(_pb_bot)
+                    _pb_note = "\u2699\ufe0f Every inside-bar count is now ALLOWED."
+                elif raw_text == "/a_ib_allowlist":
+                    _ib_blocked["a"] = set(IB_ALL) - set(A_IB_ALLOWLIST_PRESET)
+                    _apply_ib_state(); _save_ib_state("a")
+                    _pb_note = "\u2699\ufe0f A now trades ONLY 4 / 6 / 10 / 12 inside bars (forward-test preset)."
+                elif raw_text.endswith("_playbook"):
+                    _pb_note = "\u2699\ufe0f Playbook applied -- " + apply_playbook(_pb_bot)
+                if raw_text.endswith("_playbook") and not raw_text.endswith("_ib_playbook"):
+                    await send_reply(entry_flip_status_text(_pb_bot, _pb_note))
+                else:
+                    await send_reply(ib_status_text(_pb_bot, _pb_note))
+
             elif raw_text in ("/a_flip_status", "/c_flip_status") and bot_role == ("control" if raw_text.startswith("/a") else "breakout"):
                 await send_reply(entry_flip_status_text("a" if raw_text.startswith("/a") else "c"))
 
@@ -6033,6 +6710,24 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                 if _bot == "c" and _is_flip and _key == "momentum" and _on and not _c_trigger_state["momentum"]:
                     _note += "\n\u26a0\ufe0f C's Momentum Break ENTRY is OFF, so nothing will fire or flip until you send /c_momentum_on."
                 await send_reply(entry_flip_status_text(_bot, _note))
+
+            elif bot_role == "experimental" and raw_text in B_PLAYBOOK_COMMANDS:
+                _b_note = ""
+                if raw_text in ("/b_buyonly", "/b_sellonly", "/b_trend"):
+                    OIL_DIRECTION_MODE = {"/b_buyonly": "BUY_ONLY", "/b_sellonly": "SELL_ONLY", "/b_trend": "MA40"}[raw_text]
+                    set_setting("oil_direction_mode", OIL_DIRECTION_MODE)
+                    _b_note = "\u2699\ufe0f Direction mode is now *" + OIL_DIRECTION_MODE + "*" + (
+                        " -- trend following: BUY only while price is above MA40, SELL only while below." if OIL_DIRECTION_MODE == "MA40" else ".")
+                elif raw_text == "/b_playbook":
+                    _b_note = "\u2699\ufe0f Playbook applied -- " + apply_playbook_b()
+                elif raw_text in ("/b_pb_on", "/b_pb_off"):
+                    _eng_pb["on"] = raw_text.endswith("_on"); set_setting("eng_pb_on", "on" if _eng_pb["on"] else "off")
+                    _b_note = f"\u2699\ufe0f Playbook gates master is now *{'ON' if _eng_pb['on'] else 'OFF'}*."
+                elif raw_text in ("/b_size_on", "/b_size_off", "/b_adx_on", "/b_adx_off", "/b_body_on", "/b_body_off"):
+                    _gk = raw_text[3:].rsplit("_", 1)[0]
+                    _eng_pb[_gk] = raw_text.endswith("_on"); set_setting(f"eng_pb_{_gk}", "on" if _eng_pb[_gk] else "off")
+                    _b_note = f"\u2699\ufe0f The {_gk} gate is now *{'ON' if _eng_pb[_gk] else 'OFF'}*."
+                await send_reply(eng_pb_status_text(_b_note))
 
             elif bot_role == "experimental" and raw_text in ("/stats", "/pips", "/analyze", "/status", "/ctx", "/chart", "/regime", "/whatif", "/b_classic", "/b_regime", "/b_confluence", "/b_both", "/b_ma40"):
                 try:
@@ -6077,6 +6772,18 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                         await send_reply(reply)
                 except Exception as e:
                     await send_reply(f"⚠️ Error: {e}")
+
+            elif raw_text in CHART_LAYER_COMMANDS:
+                _cl_note = ""
+                if raw_text in ("/layers_all_on", "/layers_all_off"):
+                    for _k in CHART_LAYER_KEYS:
+                        CHART_LAYERS[_k] = raw_text.endswith("_on"); set_setting(f"chart_layer_{_k}", "on" if CHART_LAYERS[_k] else "off")
+                    _cl_note = f"\u2699\ufe0f All overlays are now *{'ON' if raw_text.endswith('_on') else 'OFF'}*."
+                elif raw_text != "/layers":
+                    _k, _st = raw_text[1:].rsplit("_", 1)
+                    CHART_LAYERS[_k] = (_st == "on"); set_setting(f"chart_layer_{_k}", _st)
+                    _cl_note = f"\u2699\ufe0f *{CHART_LAYER_LABELS[_k]}* overlay is now *{_st.upper()}*."
+                await send_reply(chart_layers_status_text(_cl_note))
 
             elif raw_text == "/chart" and bot_role in ("control", "breakout"):
                 _chart_err = await send_gold_chart(client, sender_chat_id, active_token, "A" if bot_role == "control" else "C")

@@ -211,7 +211,7 @@ EXPERIMENTAL_DIRECTION_MODE = "BOTH"  # LEGACY: unused by the engulfing Bot B (s
 #     TP = engulfing range projected beyond the engulfing high (BUY) / low (SELL).
 #     TP2 uses ENG_TP2_RANGE_MULT (default = TP1, so both lots exit together).
 OIL_MT5_SYMBOL = (os.getenv("OIL_MT5_SYMBOL", "CLS10.m").strip() or "CLS10.m")
-OIL_SYMBOL_HINTS = ("CLS", "OIL", "WTI", "XTI")   # a push whose "symbol" contains one of these goes to the oil cache
+OIL_SYMBOL_HINTS = ("CLS", "OIL", "WTI", "XTI", "CRUDE")   # a push whose "symbol" contains one of these goes to the oil cache
 OIL_PIP_SIZE = 0.01                               # 1 oil "pip" = 0.01 price (CLS10.m quotes 2 decimals)
 OIL_LOT_SIZE = float(os.getenv("OIL_LOT_SIZE", "0.03") or 0.03)   # lots per position (changed 2026-10-15: 0.1 -> 0.03 per leg, 2 legs per signal)
 OIL_USD_PER_PRICE_UNIT_PER_LOT = 1000.0           # confirmed from your screenshot: 0.1 lot, -0.03 move = -$3.00
@@ -398,7 +398,19 @@ HARMONIC_PATTERNS = {
 # Optional real-MT5 market-data ingress for Strategy C.
 # The MT5 EA can POST fresh M5 bars/ticks to /mt5-market-data. C prefers this cache.
 MT5_DATA_SECRET = os.getenv("MT5_DATA_SECRET", "").strip()
-MT5_DATA_CACHE_TTL_SECONDS = 90  # widened 2026-09-24: was 20s, too tight for the M1 feed --
+# 2026-11-05 FALLBACK FIX -- why Twelve Data was used "very often" although the EA was running:
+#   * "fresh" meant "an EA push arrived in the last 90 s". The EA only pushed when a NEW bar closed, i.e. every 60 s
+#     for M1 (a one-bad-poll gap already broke the 90 s limit) and every 300 s for M5 -- so the M5 cache was
+#     "stale" ~70% of the time and Bot C fell back to Twelve Data on almost every 5-minute cycle.
+#   * the 5-minute scan also ran at second 0-2 of the new candle, BEFORE the EA could push the bar that had just
+#     closed, so even a "fresh" cache held the previous bar.
+# Now: (1) EA v2.38 sends a heartbeat every 30 s, (2) TTLs are per timeframe, (3) the server briefly WAITS for the
+# just-closed bar (MT5_WAIT_*), (4) Twelve Data is only used if the MT5 feed is really dead.
+MT5_M5_CACHE_TTL_SECONDS = 360        # gold M5 + oil M5: one bar (300 s) + 60 s grace; also covers an old EA with no heartbeat
+MT5_ALIVE_AFTER_WAIT_SECONDS = 120    # if no NEW bar showed up after waiting, MT5 data is still used when the EA pushed (heartbeat) within this long
+MT5_WAIT_M1_SECONDS = 15              # max wait for the just-closed M1 bar (A loop only acts in the first 20 s of a minute)
+MT5_WAIT_M5_SECONDS = 25              # max wait for the just-closed M5 bar (C scan window is the first 45 s of the 5-min mark)
+MT5_DATA_CACHE_TTL_SECONDS = 150  # M1 TTL (was 90). widened 2026-09-24: was 20s, too tight for the M1 feed --
                                   # the EA only detects+posts a new M1 bar once per
                                   # InpPollInterval (10s default) after it closes, and the
                                   # server's A-loop checks within the first 20s of each new
@@ -3066,12 +3078,58 @@ def _extreme_trade_plan(action: str, price: float, atr: float, df: pd.DataFrame,
 
     return sl, tp1, tp2, risk
 
+def _mt5_cache_ttl(cache: dict) -> float:
+    """M1 cache = 150 s; M5 gold / oil caches = 360 s (a bar is 300 s long)."""
+    return MT5_DATA_CACHE_TTL_SECONDS if cache is mt5_market_cache_m1 else MT5_M5_CACHE_TTL_SECONDS
+
+def _mt5_cache_age(cache: dict):
+    ts = cache.get("updated_at")
+    return None if ts is None else (datetime.now(timezone.utc) - ts).total_seconds()
+
 def _mt5_cache_fresh(cache: dict = None) -> bool:
     cache = cache if cache is not None else mt5_market_cache
     ts = cache.get("updated_at")
     if cache.get("df") is None or ts is None:
         return False
-    return (datetime.now(timezone.utc) - ts).total_seconds() <= MT5_DATA_CACHE_TTL_SECONDS
+    return (datetime.now(timezone.utc) - ts).total_seconds() <= _mt5_cache_ttl(cache)
+
+def _touch_mt5_cache(cache: dict, df, source: str = "MT5_EA") -> None:
+    """Store a push and remember WHEN the newest bar last changed (a heartbeat re-push of the same bar does not count)."""
+    now = datetime.now(timezone.utc)
+    last_bar = df["datetime"].iloc[-1]
+    if cache.get("last_bar") is None or last_bar != cache.get("last_bar"):
+        cache["bar_changed_at"] = now
+    cache["last_bar"] = last_bar
+    cache["df"] = df
+    cache["updated_at"] = now
+    cache["source"] = source
+
+async def _wait_for_mt5_new_bar(cache: dict, period_seconds: int, max_wait: float) -> bool:
+    """The bar that just closed is only visible once the EA has pushed it (about 1-3 s after the candle boundary).
+    Wait (bounded) for that push instead of falling back to Twelve Data or evaluating the previous bar.
+    True = the cache already holds a bar that arrived since the current candle opened."""
+    def _has_new() -> bool:
+        ts = cache.get("bar_changed_at")
+        if cache.get("df") is None or ts is None:
+            return False
+        now_ts = datetime.now(timezone.utc).timestamp()
+        boundary = datetime.fromtimestamp((now_ts // period_seconds) * period_seconds, tz=timezone.utc)
+        return ts >= boundary
+    if _has_new():
+        return True
+    waited = 0.0
+    while waited < max_wait:
+        await asyncio.sleep(0.5)
+        waited += 0.5
+        if _has_new():
+            return True
+    return False
+
+def _mt5_alive(cache: dict, max_age: float = None) -> bool:
+    age = _mt5_cache_age(cache)
+    if cache.get("df") is None or age is None:
+        return False
+    return age <= (MT5_ALIVE_AFTER_WAIT_SECONDS if max_age is None else max_age)
 
 def _df_from_mt5_payload(payload: dict, max_bars: int = 150):
     """Accept either {'bars':[...]} or {'candles':[...]} with OHLC and time."""
@@ -3096,7 +3154,7 @@ def _df_from_mt5_payload(payload: dict, max_bars: int = 150):
     out = out.dropna(subset=["datetime", "open", "high", "low", "close"])
     return out.sort_values("datetime").drop_duplicates("datetime").tail(max_bars).reset_index(drop=True)
 
-async def evaluate_extreme_strategy(client: httpx.AsyncClient, market_df_5m: pd.DataFrame, now_wib: datetime):
+async def evaluate_extreme_strategy(client: httpx.AsyncClient, market_df_5m: pd.DataFrame, now_wib: datetime, source_hint: str = None):
     """Strategy C paper engine: Mother Bar micro-breakout. Prefers fresh
     MT5 data (ideally M1 for true extreme frequency -- see status note in
     /status); falls back to shared TD M5."""
@@ -3113,9 +3171,14 @@ async def evaluate_extreme_strategy(client: httpx.AsyncClient, market_df_5m: pd.
     # changed (trade cap, cooldown, re-entry spacing all unchanged).
 
     source = "MT5"
-    df = mt5_market_cache["df"] if _mt5_cache_fresh() else market_df_5m
-    if df is market_df_5m:
-        source = "TWELVE_DATA_FALLBACK"
+    if source_hint == "MT5" and mt5_market_cache.get("df") is not None:
+        df = mt5_market_cache["df"]                      # the scan already waited for / verified this push
+    elif source_hint == "TWELVE_DATA_FALLBACK":
+        df, source = market_df_5m, "TWELVE_DATA_FALLBACK"
+    else:                                                # legacy callers (no hint)
+        df = mt5_market_cache["df"] if _mt5_cache_fresh() else market_df_5m
+        if df is market_df_5m:
+            source = "TWELVE_DATA_FALLBACK"
 
     action, trigger, metrics = detect_extreme_m5_signal(df)
     if action == "HOLD":
@@ -3255,14 +3318,36 @@ _control_mb_state = {
     "trade_day": None,
 }
 
+async def get_gold_m5_dataframe(client: httpx.AsyncClient, now_wib: datetime):
+    """Gold M5 for the 5-minute scan (Bot C + the shared snapshot). MT5 EA push first -- zero Twelve Data credits;
+    Twelve Data 5min only when the MT5 feed is genuinely dead. Returns (df, "MT5" | "TWELVE_DATA_FALLBACK") or (None, "NO_DATA")."""
+    got_new = await _wait_for_mt5_new_bar(mt5_market_cache, 300, MT5_WAIT_M5_SECONDS)
+    if (got_new or _mt5_alive(mt5_market_cache)) and mt5_market_cache.get("df") is not None and len(mt5_market_cache["df"]) >= 6:
+        return mt5_market_cache["df"].copy(), "MT5"
+    _age = _mt5_cache_age(mt5_market_cache)
+    logging.warning(f"[DATA FALLBACK C/M5] MT5 M5 feed not usable (last EA push {'never' if _age is None else f'{_age:.0f}s ago'}, "
+                    f"waited {MT5_WAIT_M5_SECONDS}s for the new bar) -> using Twelve Data 5min.")
+    if not twelve_data_budget_ok(now_wib):
+        return None, "NO_DATA"
+    df = await fetch_timeframe_data(client, "5min", now_wib=now_wib)
+    if df is not None and len(df) >= 6:
+        return df, "TWELVE_DATA_FALLBACK"
+    return None, "NO_DATA"
+
 async def get_m1_dataframe(client: httpx.AsyncClient, now_wib: datetime):
     """Free, no-payment M1 source for Bot A: prefer the MT5 EA push
     (mt5_market_cache_m1 -- zero API cost, no rate limit); only fall back to
     a throttled Twelve Data 1min pull, capped well under the shared 800/day
     budget so a stalled MT5 feed can't starve A/B/C's core 5-minute cycle.
     Returns (df, source_label) or (None, reason)."""
-    if _mt5_cache_fresh(mt5_market_cache_m1):
+    got_new = await _wait_for_mt5_new_bar(mt5_market_cache_m1, 60, MT5_WAIT_M1_SECONDS)
+    # got_new  -> the EA pushed the bar that just closed.
+    # alive    -> no new bar yet, but the EA's heartbeat is recent (quiet market / broker made no bar): still real MT5 data.
+    if got_new or _mt5_alive(mt5_market_cache_m1):
         return mt5_market_cache_m1["df"], "MT5"
+    _age = _mt5_cache_age(mt5_market_cache_m1)
+    logging.warning(f"[DATA FALLBACK A/M1] MT5 M1 feed not usable (last EA push {'never' if _age is None else f'{_age:.0f}s ago'}, "
+                    f"waited {MT5_WAIT_M1_SECONDS}s for the new bar) -> trying Twelve Data 1min.")
     if _td_1min_fallback_ok(now_wib):
         df = await fetch_timeframe_data(client, "1min", outputsize=300, now_wib=now_wib)
         if df is not None and len(df) >= MB_LOOKBACK_BARS + 3:
@@ -5749,14 +5834,11 @@ async def background_scanning_loop():
                     continue
                 last_claimed_bucket = current_bucket
 
-                if not twelve_data_budget_ok(now_wib):
-                    await asyncio.sleep(20)
-                    continue
-
-                # ONE shared 5M request for both strategies.
-                df_5m = await fetch_timeframe_data(client, "5min", now_wib=now_wib)
+                # ONE shared 5M frame for the scan. 2026-11-05: MT5 EA push first (free, real broker bars); Twelve Data is
+                # only called -- and its daily budget only checked -- when the MT5 feed is really dead.
+                df_5m, m5_source = await get_gold_m5_dataframe(client, now_wib)
                 if df_5m is None or len(df_5m) < 6:
-                    logging.warning("[SCAN LOOP] 5M fetch failed or insufficient data this window; will retry next candle.")
+                    logging.warning("[SCAN LOOP] 5M data unavailable (MT5 feed dead and Twelve Data failed/over budget); will retry next candle.")
                     await asyncio.sleep(15)
                     continue
 
@@ -5821,7 +5903,7 @@ async def background_scanning_loop():
                 # bars received through /mt5-market-data, with shared Twelve Data
                 # M5 as a fallback. It does not request another Twelve Data feed.
                 if BREAKOUT_TELEGRAM_BOT_TOKEN and BREAKOUT_TELEGRAM_CHAT_ID:
-                    await evaluate_extreme_strategy(client, df_5m, now_wib)
+                    await evaluate_extreme_strategy(client, df_5m, now_wib, source_hint=m5_source)
 
                 del df_5m
                 gc.collect()
@@ -6025,9 +6107,7 @@ async def mt5_market_data(request: Request):
             df_oil = _df_from_mt5_payload(payload, max_bars=250)
             if df_oil is None or len(df_oil) < ENG_MA_PERIOD + ENG_SLOPE_BARS + 2:
                 return {"ok": False, "error": "invalid_or_insufficient_oil_m5_bars"}
-            mt5_market_cache_oil["df"] = df_oil
-            mt5_market_cache_oil["updated_at"] = datetime.now(timezone.utc)
-            mt5_market_cache_oil["source"] = "MT5_EA"
+            _touch_mt5_cache(mt5_market_cache_oil, df_oil)
             return {"ok": True, "source": "MT5_EA", "feed": "OIL", "timeframe": "M5", "bars": len(df_oil),
                     "last_bar": str(df_oil["datetime"].iloc[-1]), "updated_at": mt5_market_cache_oil["updated_at"].isoformat()}
         df = _df_from_mt5_payload(payload, max_bars=300 if timeframe == "M1" else 150)
@@ -6035,9 +6115,7 @@ async def mt5_market_data(request: Request):
         if df is None or len(df) < min_bars:
             return {"ok": False, "error": f"invalid_or_insufficient_{timeframe.lower()}_bars"}
         cache = mt5_market_cache_m1 if timeframe == "M1" else mt5_market_cache
-        cache["df"] = df
-        cache["updated_at"] = datetime.now(timezone.utc)
-        cache["source"] = "MT5_EA"
+        _touch_mt5_cache(cache, df)
         return {
             "ok": True,
             "source": "MT5_EA",

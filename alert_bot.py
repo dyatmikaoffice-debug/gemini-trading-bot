@@ -100,6 +100,11 @@ class EndpointFilter(logging.Filter):
 
 logging.getLogger("uvicorn.access").addFilter(EndpointFilter())
 
+# httpx logs every request URL at INFO -- that prints the Telegram bot tokens and the
+# Twelve Data apikey into the Render logs. Only let it through for real problems.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 # --- ENVIRONMENT VARIABLES & SANITIZATION ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
@@ -234,8 +239,10 @@ def _env_float(name: str, default: float) -> float:
 # Set NAS_MT5_SYMBOL to the EXACT broker symbol (USTEC.m / NAS100.m / US100.m ...) -- it is also what /get-latest-signal returns.
 # IMPORTANT (confirm against your broker's contract spec): NAS_USD_PER_PRICE_UNIT_PER_LOT = $ per 1.0 index point per 1.0 lot,
 # NAS_PIP_SIZE = how many index points one reported "pip" is, NAS_LOT_SIZE = lots per leg (2 legs per signal).
-NAS_MT5_SYMBOL = (os.getenv("NAS_MT5_SYMBOL", "USTEC.m").strip() or "USTEC.m")
-NAS_SYMBOL_HINTS = ("NAS", "NDX", "US100", "USTEC", "UT100", "TECH100", "NQ100")   # a push whose "symbol" contains one of these goes to B's cache
+NAS_MT5_SYMBOL = (os.getenv("NAS_MT5_SYMBOL", "NQ.m").strip() or "NQ.m")   # 2026-12-07 fix: your broker's Nasdaq CFD is NQ.m (was USTEC.m)
+# 2026-12-07 fix: "NQ" added -- before, a push for NQ.m matched none of these, fell through to the GOLD branch and
+# Nasdaq bars (~26,800) were stored as gold M5/M1 data, corrupting Bot A/C. Gold/oil symbols never contain "NQ".
+NAS_SYMBOL_HINTS = ("NAS", "NDX", "US100", "USTEC", "UT100", "TECH100", "NQ100", "NQ")   # a push whose "symbol" contains one of these goes to B's cache
 NAS_PIP_SIZE = max(_env_float("NAS_PIP_SIZE", 1.0), 1e-9)                      # 1 reported "pip" = 1.0 index point
 NAS_LOT_SIZE = _env_float("NAS_LOT_SIZE", 0.10)                                # lots per leg (2 legs per signal)
 NAS_USD_PER_PRICE_UNIT_PER_LOT = _env_float("NAS_USD_PER_PRICE_UNIT_PER_LOT", 1.0)   # $ per 1.0 point per 1.0 lot (typical CFD = 1.0; some brokers 10 or 20)
@@ -2345,8 +2352,26 @@ async def send_telegram_alert(client: httpx.AsyncClient, text: str, target_chat_
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     try:
         res = await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
-        if res.status_code != 200: await client.post(url, json={"chat_id": chat_id, "text": text})
-    except Exception as e: logging.error(f"[TELEGRAM EXCEPTION] {e}")
+        if res.status_code == 200:
+            return
+        # Most common cause: an unpaired _ * ` or [ in the text breaks Telegram's Markdown parser
+        # ("can't parse entities"). Resend as plain text so the alert still arrives.
+        try:
+            reason = res.json().get("description", res.text[:200])
+        except Exception:
+            reason = res.text[:200]
+        res2 = await client.post(url, json={"chat_id": chat_id, "text": text})
+        if res2.status_code == 200:
+            logging.info(f"[TELEGRAM] Markdown rejected ({reason}) -> sent as plain text to chat {chat_id}.")
+        else:
+            try:
+                reason2 = res2.json().get("description", res2.text[:200])
+            except Exception:
+                reason2 = res2.text[:200]
+            logging.error(f"[TELEGRAM FAILED] chat {chat_id}: markdown={reason} | plain={reason2}")
+    except Exception as e:
+        # str(e) from httpx can include the request URL, which contains the bot token.
+        logging.error(f"[TELEGRAM EXCEPTION] {type(e).__name__}: {str(e).replace(bot_token, '<token>')}")
 
 
 def set_execution_ema_columns(df_5m: pd.DataFrame, fast: int, slow: int) -> pd.DataFrame:
@@ -3155,6 +3180,20 @@ def _mt5_cache_ttl(cache: dict) -> float:
 def _mt5_cache_age(cache: dict):
     ts = cache.get("updated_at")
     return None if ts is None else (datetime.now(timezone.utc) - ts).total_seconds()
+
+def _mt5_feed_status_lines() -> str:
+    """/status: the bridge ping (GET /get-latest-signal) and the DATA push (POST /mt5-market-data) are two different
+    things. An EA that only copies trades shows 'Connected' while every bot still runs on Twelve Data. Show both."""
+    out = []
+    for label, cache in (("Gold M1 (A)", mt5_market_cache_m1), ("Gold M5 (C)", mt5_market_cache), ("Nasdaq M5 (B)", mt5_market_cache_oil)):
+        age = _mt5_cache_age(cache)
+        if age is None:
+            out.append(f"\u2022 Data push {label}: \U0001f534 never received")
+        else:
+            icon = "\U0001f7e2" if age < 120 else ("\U0001f7e1" if age < 360 else "\U0001f534")
+            out.append(f"\u2022 Data push {label}: {icon} {age:.0f}s ago")
+    return "\n".join(out) + "\n"
+
 
 def _mt5_cache_fresh(cache: dict = None) -> bool:
     cache = cache if cache is not None else mt5_market_cache
@@ -7417,7 +7456,8 @@ async def _handle_telegram_webhook(request: Request, bot_role: str):
                         f"{status_icon} *SYSTEM & BRIDGE STATUS*\n"
                         f"\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\u2015\n"
                         f"\u2022 Trading State: *{'ACTIVE' if SYSTEM_TRADING_ENABLED else 'PAUSED (Kill-Switch)'}*\n"
-                        f"\u2022 MT5 Bridge: *{conn_msg}*\n"
+                        f"\u2022 MT5 Bridge (signal polling): {conn_msg}\n"
+                        f"{_mt5_feed_status_lines()}"
                         f"\u2022 Server Time: `{now_wib.strftime('%Y-%m-%d %H:%M:%S WIB')}`\n\n"
                         f"{bias_icon} *1H DIRECTIONAL BIAS (EMA{ONE_H_EMA_PERIOD}):* *{bias_val}* ({bias_sep_val:+.3f}% sep)\n"
                         f"\u2022 {bias_note}\n"

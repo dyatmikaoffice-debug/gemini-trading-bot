@@ -479,8 +479,7 @@ def format_performance_segment(dim_name: str, buckets: dict, min_sample_to_flag:
             elif win_rate > 65:
                 flag = " ✅ strong"
         lines.append(f"• {label}: n={n}, WR={win_rate:.0f}%, AvgR={avg_r:+.2f}{flag}")
-    return "
-".join(lines)
+    return "\n".join(lines)
 
 
 def compute_pullback_zone(action: str, swing_high: float, swing_low: float):
@@ -539,15 +538,13 @@ async def analyze_signal_with_ai(proposed_action: str, trigger_type: str, curren
     if is_breakout:
         strategy_label = "Breakout Continuation (trend-following momentum entry)"
         veto_rules_text = (
-            "- VETO if 5M ADX is below 20.0 (trend too weak to sustain a breakout; high risk of a false break/fakeout).
-"
+            "- VETO if 5M ADX is below 20.0 (trend too weak to sustain a breakout; high risk of a false break/fakeout).\n"
             "- VETO if 5M ADX is above 70.0 (parabolic/overextended move, high risk of an imminent sharp pullback)."
         )
     else:
         strategy_label = "Liquidity Sweep + Break-of-Structure (reversal entry)"
         veto_rules_text = (
-            "- VETO if 5M ADX is above 45.0 (indicating an extreme unstoppable runaway trend that destroys mean-reversion setups).
-"
+            "- VETO if 5M ADX is above 45.0 (indicating an extreme unstoppable runaway trend that destroys mean-reversion setups).\n"
             "- VETO if 5M ADX is below 12.0 (indicating dead market liquidity)."
         )
 
